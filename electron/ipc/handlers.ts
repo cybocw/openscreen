@@ -20,6 +20,12 @@ import {
 } from "../../src/lib/recordingSession";
 import { mainT } from "../i18n";
 import { RECORDINGS_DIR } from "../main";
+import {
+	approvePath,
+	isReadablePath,
+	isReadableSiblingPath,
+	normalizeAccessPath,
+} from "./pathAccess";
 
 const PROJECT_FILE_EXTENSION = "openscreen";
 const SHORTCUTS_FILE = path.join(app.getPath("userData"), "shortcuts.json");
@@ -30,26 +36,21 @@ const ALLOWED_IMPORT_VIDEO_EXTENSIONS = new Set([".webm", ".mp4", ".mov", ".avi"
  * Paths explicitly approved by the user via file picker dialogs or project loads.
  * These are added at runtime when the user selects files from outside the default directories.
  */
-const approvedPaths = new Set<string>();
+const approvedPaths = new Map<string, string>();
 
-function approveFilePath(filePath: string): void {
-	approvedPaths.add(path.resolve(filePath));
+async function approveFilePath(filePath: string): Promise<boolean> {
+	return approvePath(approvedPaths, filePath);
 }
 
 function getAllowedReadDirs(): string[] {
 	return [RECORDINGS_DIR];
 }
 
-function isPathWithinDir(filePath: string, dirPath: string): boolean {
-	const resolved = path.resolve(filePath);
-	const resolvedDir = path.resolve(dirPath);
-	return resolved === resolvedDir || resolved.startsWith(resolvedDir + path.sep);
-}
-
-function isPathAllowed(filePath: string): boolean {
-	const resolved = path.resolve(filePath);
-	if (approvedPaths.has(resolved)) return true;
-	return getAllowedReadDirs().some((dir) => isPathWithinDir(resolved, dir));
+async function isPathAllowed(filePath: string): Promise<boolean> {
+	return isReadablePath(filePath, {
+		allowedDirs: getAllowedReadDirs(),
+		approvedPaths,
+	});
 }
 
 function hasAllowedImportVideoExtension(filePath: string): boolean {
@@ -65,7 +66,7 @@ async function approveReadableVideoPath(
 		return null;
 	}
 
-	if (isPathAllowed(normalizedPath)) {
+	if (await isPathAllowed(normalizedPath)) {
 		return normalizedPath;
 	}
 
@@ -77,8 +78,9 @@ async function approveReadableVideoPath(
 	// paths within those directories. This prevents malicious project files from
 	// approving reads to arbitrary filesystem locations.
 	if (trustedDirs) {
-		const resolved = path.resolve(normalizedPath);
-		const withinTrusted = trustedDirs.some((dir) => isPathWithinDir(resolved, dir));
+		const withinTrusted = await isReadablePath(normalizedPath, {
+			allowedDirs: trustedDirs,
+		});
 		if (!withinTrusted) {
 			return null;
 		}
@@ -93,7 +95,9 @@ async function approveReadableVideoPath(
 		return null;
 	}
 
-	approveFilePath(normalizedPath);
+	if (!(await approveFilePath(normalizedPath))) {
+		return null;
+	}
 	return normalizedPath;
 }
 
@@ -171,10 +175,6 @@ let selectedSource: SelectedSource | null = null;
 let currentProjectPath: string | null = null;
 let currentRecordingSession: RecordingSession | null = null;
 
-function normalizePath(filePath: string) {
-	return path.resolve(filePath);
-}
-
 function normalizeVideoSourcePath(videoPath?: string | null): string | null {
 	if (typeof videoPath !== "string") {
 		return null;
@@ -200,7 +200,7 @@ function isTrustedProjectPath(filePath?: string | null) {
 	if (!filePath || !currentProjectPath) {
 		return false;
 	}
-	return normalizePath(filePath) === normalizePath(currentProjectPath);
+	return normalizeAccessPath(filePath) === normalizeAccessPath(currentProjectPath);
 }
 
 function setCurrentRecordingSessionState(session: RecordingSession | null) {
@@ -225,6 +225,14 @@ async function loadRecordedSessionForVideoPath(
 
 	try {
 		const manifestPath = getSessionManifestPathForVideo(normalizedVideoPath);
+		const canReadManifest = await isReadableSiblingPath(normalizedVideoPath, manifestPath, {
+			allowedDirs: getAllowedReadDirs(),
+			approvedPaths,
+		});
+		if (!canReadManifest) {
+			return null;
+		}
+
 		const content = await fs.readFile(manifestPath, "utf-8");
 		const session = normalizeRecordingSession(JSON.parse(content));
 		if (!session) {
@@ -242,10 +250,27 @@ async function loadRecordedSessionForVideoPath(
 				: {}),
 		};
 
-		const targetPath = normalizePath(normalizedVideoPath);
-		const screenMatches = normalizePath(normalizedSession.screenVideoPath) === targetPath;
+		const trustedSessionDir = path.dirname(normalizedVideoPath);
+		const screenAllowed = await isReadablePath(normalizedSession.screenVideoPath, {
+			allowedDirs: [trustedSessionDir],
+		});
+		if (!screenAllowed) {
+			return null;
+		}
+
+		const webcamAllowed = normalizedSession.webcamVideoPath
+			? await isReadablePath(normalizedSession.webcamVideoPath, {
+					allowedDirs: [trustedSessionDir],
+				})
+			: true;
+		if (!webcamAllowed) {
+			return null;
+		}
+
+		const targetPath = normalizeAccessPath(normalizedVideoPath);
+		const screenMatches = normalizeAccessPath(normalizedSession.screenVideoPath) === targetPath;
 		const webcamMatches = normalizedSession.webcamVideoPath
-			? normalizePath(normalizedSession.webcamVideoPath) === targetPath
+			? normalizeAccessPath(normalizedSession.webcamVideoPath) === targetPath
 			: false;
 
 		return screenMatches || webcamMatches ? normalizedSession : null;
@@ -490,7 +515,7 @@ export function registerIpcHandlers(
 				return { success: false, message: "Invalid file path" };
 			}
 
-			if (!isPathAllowed(normalizedPath)) {
+			if (!(await isPathAllowed(normalizedPath))) {
 				console.warn(
 					"[read-binary-file] Rejected path outside allowed directories:",
 					normalizedPath,
@@ -542,7 +567,7 @@ export function registerIpcHandlers(
 			return { success: true, samples: [] };
 		}
 
-		if (!isPathAllowed(targetVideoPath)) {
+		if (!(await isPathAllowed(targetVideoPath))) {
 			console.warn(
 				"[get-cursor-telemetry] Rejected path outside allowed directories:",
 				targetVideoPath,
@@ -552,6 +577,14 @@ export function registerIpcHandlers(
 
 		const telemetryPath = `${targetVideoPath}.cursor.json`;
 		try {
+			const canReadTelemetry = await isReadableSiblingPath(targetVideoPath, telemetryPath, {
+				allowedDirs: getAllowedReadDirs(),
+				approvedPaths,
+			});
+			if (!canReadTelemetry) {
+				return { success: true, samples: [] };
+			}
+
 			const content = await fs.readFile(telemetryPath, "utf-8");
 			const parsed = JSON.parse(content);
 			const rawSamples = Array.isArray(parsed)
@@ -877,16 +910,16 @@ export function registerIpcHandlers(
 
 	ipcMain.handle("set-current-video-path", async (_, path: string) => {
 		const normalizedPath = normalizeVideoSourcePath(path);
-		if (!normalizedPath || !isPathAllowed(normalizedPath)) {
+		if (!normalizedPath || !(await isPathAllowed(normalizedPath))) {
 			return { success: false, message: "Video path has not been approved" };
 		}
 
 		const restoredSession = await loadRecordedSessionForVideoPath(normalizedPath);
 		if (restoredSession) {
 			// Approve all media paths from the restored session so they can be read later
-			approveFilePath(restoredSession.screenVideoPath);
+			await approveFilePath(restoredSession.screenVideoPath);
 			if (restoredSession.webcamVideoPath) {
-				approveFilePath(restoredSession.webcamVideoPath);
+				await approveFilePath(restoredSession.webcamVideoPath);
 			}
 			setCurrentRecordingSessionState(restoredSession);
 		} else {
